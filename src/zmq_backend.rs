@@ -87,7 +87,8 @@ fn readout_max_bytes(max_floats: usize) -> Result<i64, BackendError> {
 }
 
 fn validate_handshake_limit(endpoint: &str, max_floats: usize) -> Result<(), BackendError> {
-    if (endpoint.starts_with("ipc://") || endpoint.starts_with("tcp://")) && max_floats < 5 {
+    let uses_wire_protocol = endpoint.starts_with("ipc://") || endpoint.starts_with("tcp://");
+    if uses_wire_protocol && max_floats < 5 {
         return Err(BackendError::InitializationError(
             "ZMQ readout limit must be at least 5 floats for IPC or TCP handshakes".into(),
         ));
@@ -405,7 +406,10 @@ impl ZmqIpcBackend {
     }
 
     fn try_recv_readout_packet(&mut self) -> Result<Option<(i64, Vec<f32>)>, BackendError> {
-        let mut guard = self.lock_sub_socket();
+        let mut guard = self
+            .sub_socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let socket = guard.as_mut().ok_or_else(|| {
             BackendError::CommunicationError("SUB socket not connected".to_string())
         })?;
@@ -422,9 +426,9 @@ impl ZmqIpcBackend {
             let drained = socket.drain_multipart();
             if !drained {
                 *guard = None;
+                self.initialized = false;
             }
             drop(guard);
-            self.initialized = drained;
             self.malformed_readouts = self.malformed_readouts.saturating_add(1);
             let message = if drained {
                 "ZMQ readout must be a single frame"
@@ -444,8 +448,15 @@ impl ZmqIpcBackend {
 
     fn receive_readout(&mut self) -> Result<Vec<f32>, BackendError> {
         let started = Instant::now();
+        self.receive_readout_with_budget(|received| Self::drain_budget_exhausted(received, started))
+    }
+
+    fn receive_readout_with_budget(
+        &mut self,
+        exhausted: impl Fn(u32) -> bool,
+    ) -> Result<Vec<f32>, BackendError> {
         let mut received = 0u32;
-        while !Self::drain_budget_exhausted(received, started) {
+        while !exhausted(received) {
             let Some((tick, readout)) = self.try_recv_readout_packet()? else {
                 break;
             };
@@ -757,13 +768,19 @@ mod tests {
             backend.process_batch(&[]),
             Err(BackendError::CommunicationError(_))
         ));
-        assert!(backend.lock_sub_socket().is_none());
+        let socket_closed = backend.lock_sub_socket().is_none();
         assert!(matches!(
             backend.process_batch(&[]),
             Err(BackendError::InitializationError(_))
         ));
-        assert_eq!(backend.readout_cache_snapshot_for_tests(), (1, vec![1.0]));
-        assert_eq!(backend.malformed_readouts(), 1);
+        assert_eq!(
+            (
+                socket_closed,
+                backend.readout_cache_snapshot_for_tests(),
+                backend.malformed_readouts()
+            ),
+            (true, (1, vec![1.0]), 1)
+        );
         backend.initialize_at(&unique_test_endpoint()).unwrap();
         assert_eq!(backend.process_batch(&[]).unwrap(), vec![1.0]);
     }
@@ -788,11 +805,16 @@ mod tests {
             .send_multipart([make_packet(2, &[2.0]), make_packet(3, &[3.0])], 0)
             .unwrap();
         let result = backend.process_batch(&[]);
-        assert_eq!(backend.readout_cache_snapshot_for_tests(), (1, vec![1.0]));
         assert!(matches!(result, Err(BackendError::CommunicationError(_))));
+        assert_eq!(
+            (
+                backend.readout_cache_snapshot_for_tests(),
+                backend.malformed_readouts(),
+                backend.skipped_readouts()
+            ),
+            ((1, vec![1.0]), 1, 0)
+        );
         assert_eq!(backend.process_batch(&[]).unwrap(), vec![1.0]);
-        assert_eq!(backend.malformed_readouts(), 1);
-        assert_eq!(backend.skipped_readouts(), 0);
         publisher.send(make_packet(4, &[4.0]), 0).unwrap();
         assert_eq!(backend.process_batch(&[]).unwrap(), vec![4.0]);
     }
@@ -1011,15 +1033,17 @@ mod tests {
         publisher.send(&b"garbage"[..], 0).unwrap();
 
         assert!(matches!(
-            backend.process_batch(&[]),
+            backend.receive_readout_with_budget(|_| false),
             Err(BackendError::CommunicationError(_))
         ));
         assert_eq!(
-            backend.readout_cache_snapshot_for_tests(),
-            (100, vec![0.75])
+            (
+                backend.readout_cache_snapshot_for_tests(),
+                backend.malformed_readouts(),
+                backend.skipped_readouts()
+            ),
+            ((100, vec![0.75]), 1, 0)
         );
-        assert_eq!(backend.malformed_readouts(), 1);
-        assert_eq!(backend.skipped_readouts(), 0);
         assert_eq!(backend.process_batch(&[]).unwrap(), vec![0.75]);
     }
 
@@ -1033,18 +1057,30 @@ mod tests {
             .unwrap();
         publisher.send(make_packet(4, &[4.0]), 0).unwrap();
         assert!(matches!(
-            backend.process_batch(&[]),
+            backend.receive_readout_with_budget(|_| false),
             Err(BackendError::CommunicationError(_))
         ));
-        assert_eq!(backend.readout_cache_snapshot_for_tests(), (3, vec![3.0]));
-        assert_eq!(backend.process_batch(&[]).unwrap(), vec![4.0]);
-        assert_eq!(backend.tick(), 4);
-        assert_eq!(backend.malformed_readouts(), 1);
-        assert_eq!(backend.skipped_readouts(), 1);
+        let cached = backend.readout_cache_snapshot_for_tests();
+        let next = backend.process_batch(&[]).unwrap();
+        assert_eq!(
+            (
+                cached,
+                next,
+                backend.tick(),
+                backend.malformed_readouts(),
+                backend.skipped_readouts()
+            ),
+            ((3, vec![3.0]), vec![4.0], 4, 1, 1)
+        );
         backend.reset().unwrap();
-        assert_eq!(backend.malformed_readouts(), 0);
-        assert_eq!(backend.skipped_readouts(), 0);
-        assert_eq!(backend.tick(), 0);
+        assert_eq!(
+            (
+                backend.malformed_readouts(),
+                backend.skipped_readouts(),
+                backend.tick()
+            ),
+            (0, 0, 0)
+        );
     }
 
     #[test]

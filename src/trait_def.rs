@@ -28,6 +28,7 @@ use crate::{BackendError, EmbeddingBatch, GradientBatch, RustBackend, SpikeBatch
 /// The exact number of elements depends on the backend implementation.
 pub trait IpcBackend: Send + Sync {
     /// Whether a previously initialized backend can still serve requests.
+    /// The default assumes the backend remains usable after initialization.
     /// Backends that can lose their session should override this method.
     fn is_initialized(&self) -> bool {
         true

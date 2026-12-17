@@ -38,10 +38,9 @@ use crate::{BackendError, IpcBackend};
 /// Shareable REST application state: one backend behind a mutex plus the
 /// server-observed initialized flag.
 ///
-/// The flag is authoritative for the 409 gate: it is set only after a
-/// successful `initialize` and cleared after a successful `reset`, matching
-/// the `IpcBackend` reset contract (connection-oriented backends drop their
-/// initialized state on reset).
+/// The 409 gate requires both this flag and the backend's session status.
+/// The flag is set after successful initialization and cleared on reset or
+/// when the backend reports a closed session.
 pub struct AppState {
     backend: Mutex<Box<dyn IpcBackend>>,
     initialized: AtomicBool,
