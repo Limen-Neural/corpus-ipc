@@ -107,12 +107,15 @@ enable `ZMQ_CONFLATE`. When the HWM is reached, libzmq silently drops further
 publications (it does not evict the oldest queued frames), so a slow consumer
 can still observe a stale head-of-queue after a burst. Each `process_batch`
 call keeps `DONTWAIT` semantics and drains under a message-count and time
-budget (then stops at `EAGAIN`), returning the newest valid frame seen in that
-bounded drain (or the cached readout if none arrived). `skipped_readouts()`
-counts valid frames deliberately superseded while draining, and
-`malformed_readouts()` counts malformed or over-limit frames rejected with
-`BackendError` without updating the cache. Neither counter includes packets
-libzmq silently drops at its HWM.
+budget. On `EAGAIN` or budget exhaustion it returns the newest valid readout
+or the previous cache if none arrived.
+
+The first malformed message or receive failure stops the drain and returns
+an error. The cache and tick keep the newest valid readout already consumed.
+For example, `[tick 100, garbage]` returns an error with tick 100 cached.
+Later messages remain queued while the socket stays open. `skipped_readouts()`
+counts valid frames superseded within a drain. `malformed_readouts()` counts
+rejected messages, excluding receive failures. Neither includes libzmq drops.
 
 ### ZMQ reconnect and close behavior
 
@@ -141,10 +144,19 @@ The SUB reads `CORPUS_IPC_ZMQ_MAX_READOUT_FLOATS` at initialization (default
 **1024 floats**). Before connecting it sets `ZMQ_MAXMSGSIZE` to
 `8 + 4 * max_floats` bytes (4104 by default). On IPC and TCP, libzmq rejects
 oversized frames before allocating the full payload and disconnects the peer.
-The backend cannot count those drops. The parser independently rejects
+The backend cannot count those drops or report them to `process_batch`.
+Bundled libzmq 4.3.4 ends the session on this protocol error. After fixing
+the publisher, call `reset()` then `initialize()` to resume delivery.
+
+The parser independently rejects
 truncated or misaligned packets (`CommunicationError`) and excess floats
 (`InvalidInput`). Both limits stay fixed across automatic reconnects.
 Call `reset()` then `initialize()` to apply a changed environment value.
+
+The byte cap also covers the publisher's ZMTP handshake. With the bundled
+libzmq 4.3.4 PUB over IPC, limits of 1–4 floats prevent the subscription
+from becoming ready. Allow at least 5 floats for that setup, and more if
+the publisher sends additional handshake metadata.
 
 Each readout occupies one frame. A multipart message produces one
 `CommunicationError` and counts once as malformed. The SUB discards up to
