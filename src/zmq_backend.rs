@@ -310,7 +310,15 @@ impl ZmqIpcBackend {
         endpoint: &str,
         cfg: ReconnectConfig,
     ) -> Result<(), BackendError> {
-        let max_floats = max_readout_float_limit();
+        self.connect_sub_with_limit(endpoint, cfg, max_readout_float_limit())
+    }
+
+    fn connect_sub_with_limit(
+        &mut self,
+        endpoint: &str,
+        cfg: ReconnectConfig,
+        max_floats: usize,
+    ) -> Result<(), BackendError> {
         validate_handshake_limit(endpoint, max_floats)?;
         let max_bytes = readout_max_bytes(max_floats)?;
         let socket = self
@@ -701,6 +709,30 @@ mod tests {
             assert!(validate_handshake_limit(endpoint, 5).is_ok());
         }
         assert!(validate_handshake_limit("inproc://readout", 1).is_ok());
+    }
+
+    #[test]
+    fn ipc_handshake_limit_boundary_with_publisher() {
+        let endpoint = unique_test_endpoint();
+        let publisher = shared_context().socket(zmq::XPUB).unwrap();
+        publisher.set_rcvtimeo(2000).unwrap();
+        publisher.bind(&endpoint).unwrap();
+        let cfg = ReconnectConfig {
+            ivl_ms: 10,
+            ivl_max_ms: 100,
+        };
+        let mut backend = ZmqIpcBackend::new();
+        assert!(matches!(
+            backend.connect_sub_with_limit(&endpoint, cfg, 4),
+            Err(BackendError::InitializationError(_))
+        ));
+        backend.connect_sub_with_limit(&endpoint, cfg, 5).unwrap();
+        assert_eq!(publisher.recv_bytes(0).unwrap(), [1]);
+        publisher.send(make_packet(5, &[1.0; 5]), 0).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || matches!(
+            backend.try_recv_readout_packet(),
+            Ok(Some((5, _)))
+        )));
     }
 
     #[test]
