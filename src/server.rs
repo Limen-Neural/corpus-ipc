@@ -38,10 +38,9 @@ use crate::{BackendError, IpcBackend};
 /// Shareable REST application state: one backend behind a mutex plus the
 /// server-observed initialized flag.
 ///
-/// The flag is authoritative for the 409 gate: it is set only after a
-/// successful `initialize` and cleared after a successful `reset`, matching
-/// the `IpcBackend` reset contract (connection-oriented backends drop their
-/// initialized state on reset).
+/// The 409 gate requires both this flag and the backend's session status.
+/// The flag is set after successful initialization and cleared on reset or
+/// when the backend reports a closed session.
 pub struct AppState {
     backend: Mutex<Box<dyn IpcBackend>>,
     initialized: AtomicBool,
@@ -206,10 +205,15 @@ fn with_initialized_backend<R>(
     // Check the flag under the backend lock: /reset and /initialize update it
     // while holding the same lock, so gate and operation stay serialized and
     // a concurrent reset cannot sneak between the check and the call.
-    if !state.initialized.load(Ordering::SeqCst) {
+    if !state.initialized.load(Ordering::SeqCst) || !backend.is_initialized() {
+        state.initialized.store(false, Ordering::SeqCst);
         return Err(ApiError::not_initialized());
     }
-    f(&mut backend).map_err(|e| backend_error(&e))
+    let result = f(&mut backend);
+    if !backend.is_initialized() {
+        state.initialized.store(false, Ordering::SeqCst);
+    }
+    result.map_err(|e| backend_error(&e))
 }
 
 // ---------- Handlers ----------
@@ -263,4 +267,45 @@ async fn reset(State(state): State<Arc<AppState>>) -> ApiResult<Json<AckRes>> {
         ok: true,
         message: "reset",
     }))
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    struct DisconnectingBackend(bool);
+
+    impl IpcBackend for DisconnectingBackend {
+        fn is_initialized(&self) -> bool {
+            self.0
+        }
+        fn initialize(&mut self, _: Option<&str>) -> Result<(), BackendError> {
+            self.0 = true;
+            Ok(())
+        }
+        fn process_batch(&mut self, _: &[f32]) -> Result<Vec<f32>, BackendError> {
+            self.0 = false;
+            Err(BackendError::CommunicationError("connection closed".into()))
+        }
+        fn save_state(&self, _: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn get_spike_states(&self) -> Vec<bool> {
+            vec![]
+        }
+        fn reset(&mut self) -> Result<(), BackendError> {
+            self.0 = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closed_session_clears_the_rest_gate() {
+        let state = AppState::new(Box::new(DisconnectingBackend(true)));
+        state.initialized.store(true, Ordering::SeqCst);
+        let first = with_initialized_backend(&state, |backend| backend.process_batch(&[]));
+        assert_eq!(first.unwrap_err().status, StatusCode::BAD_GATEWAY);
+        let next = with_initialized_backend(&state, |backend| backend.save_state("ignored"));
+        assert_eq!(next.unwrap_err().status, StatusCode::CONFLICT);
+    }
 }
