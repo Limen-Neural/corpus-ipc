@@ -27,6 +27,12 @@ use crate::{BackendError, EmbeddingBatch, GradientBatch, RustBackend, SpikeBatch
 /// `process_batch` returns a `Vec<f32>` containing the processed outputs.
 /// The exact number of elements depends on the backend implementation.
 pub trait IpcBackend: Send + Sync {
+    /// Whether a previously initialized backend can still serve requests.
+    /// Backends that can lose their session should override this method.
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
     /// Process a dynamic slice of input signals through the compute backend.
     ///
     /// # Arguments

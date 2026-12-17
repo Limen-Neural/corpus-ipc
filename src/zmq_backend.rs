@@ -86,6 +86,15 @@ fn readout_max_bytes(max_floats: usize) -> Result<i64, BackendError> {
         })
 }
 
+fn validate_handshake_limit(endpoint: &str, max_floats: usize) -> Result<(), BackendError> {
+    if (endpoint.starts_with("ipc://") || endpoint.starts_with("tcp://")) && max_floats < 5 {
+        return Err(BackendError::InitializationError(
+            "ZMQ readout limit must be at least 5 floats for IPC or TCP handshakes".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Default initial reconnect interval (`ZMQ_RECONNECT_IVL`), in milliseconds.
 /// Matches the libzmq default of 100 ms and is applied explicitly so the
 /// value is documented and overrideable via [`ENV_RECONNECT_IVL_MS`].
@@ -206,6 +215,7 @@ pub type ZmqRuntimeBackend = ZmqIpcBackend;
 /// Before connecting it sets `ZMQ_MAXMSGSIZE` to `8 + 4 * max_floats` bytes.
 /// The cap must also fit the publisher's ZMTP handshake. With the bundled
 /// libzmq PUB over IPC, allow at least five floats even for smaller readouts.
+/// IPC and TCP initialization rejects smaller limits.
 /// [`parse_readout_packet`] uses the same limit for the socket's lifetime,
 /// including automatic reconnects. Call `reset()` then `initialize()` to
 /// pick up an environment change.
@@ -301,6 +311,7 @@ impl ZmqIpcBackend {
         cfg: ReconnectConfig,
     ) -> Result<(), BackendError> {
         let max_floats = max_readout_float_limit();
+        validate_handshake_limit(endpoint, max_floats)?;
         let max_bytes = readout_max_bytes(max_floats)?;
         let socket = self
             .context
@@ -473,6 +484,10 @@ impl Default for ZmqIpcBackend {
 }
 
 impl IpcBackend for ZmqIpcBackend {
+    fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
     /// Process a dynamic slice of input signals through the compute backend.
     ///
     /// For ZMQ this ignores the `inputs` (the backend is a readout subscriber)
@@ -674,6 +689,18 @@ mod tests {
             .ingest_readout_packet(&make_packet(1, &[1.0]))
             .unwrap();
         (publisher, backend)
+    }
+
+    #[test]
+    fn network_handshake_limit_rejects_too_small_caps() {
+        for endpoint in ["ipc:///tmp/readout", "tcp://127.0.0.1:1234"] {
+            assert!(matches!(
+                validate_handshake_limit(endpoint, 4),
+                Err(BackendError::InitializationError(_))
+            ));
+            assert!(validate_handshake_limit(endpoint, 5).is_ok());
+        }
+        assert!(validate_handshake_limit("inproc://readout", 1).is_ok());
     }
 
     #[test]

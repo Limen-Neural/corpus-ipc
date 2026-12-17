@@ -155,8 +155,8 @@ Call `reset()` then `initialize()` to apply a changed environment value.
 
 The byte cap also covers the publisher's ZMTP handshake. With the bundled
 libzmq 4.3.4 PUB over IPC, limits of 1–4 floats prevent the subscription
-from becoming ready. Allow at least 5 floats for that setup, and more if
-the publisher sends additional handshake metadata.
+from becoming ready. Initialization rejects limits below 5 for IPC and TCP.
+Allow more if the publisher sends additional handshake metadata.
 
 Each readout occupies one frame. A multipart message produces one
 `CommunicationError` and counts once as malformed. The SUB discards up to
