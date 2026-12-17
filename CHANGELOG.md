@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The binary readout SUB now caps wire frames at the configured tick and
+  float payload size and rejects multipart messages (#73).
+
 ## [0.2.1] - 2026-10-26
 
 ### Fixed

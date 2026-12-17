@@ -63,14 +63,27 @@ const DEFAULT_READOUT_IPC: &str = "ipc:///tmp/corpus_ipc_readout.ipc";
 /// without first obtaining exclusive access (the backend's [`Mutex`]).
 struct ExclusiveSocket {
     socket: zmq::Socket,
+    max_floats: usize,
 }
 
 const READOUT_RCVHWM: i32 = 16;
+/// Match the structured subscriber's bound on extra multipart frames.
+const MULTIPART_DRAIN_LIMIT: usize = 8;
 /// Cap on non-blocking recv iterations per `process_batch` so a saturated
 /// publisher cannot pin the backend mutex forever waiting for EAGAIN.
 const RECEIVE_DRAIN_MAX_MESSAGES: u32 = 64; // >= READOUT_RCVHWM*4; keep const-friendly
 /// Soft wall-clock budget for the same drain (parse time included).
 const RECEIVE_DRAIN_MAX_DURATION: Duration = Duration::from_millis(5);
+
+fn readout_max_bytes(max_floats: usize) -> Result<i64, BackendError> {
+    i64::try_from(max_floats)
+        .ok()
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|bytes| bytes.checked_add(8))
+        .ok_or_else(|| {
+            BackendError::InitializationError("readout limit exceeds ZMQ_MAXMSGSIZE range".into())
+        })
+}
 
 /// Default initial reconnect interval (`ZMQ_RECONNECT_IVL`), in milliseconds.
 /// Matches the libzmq default of 100 ms and is applied explicitly so the
@@ -115,8 +128,20 @@ fn reconnect_config_from_env() -> ReconnectConfig {
 }
 
 impl ExclusiveSocket {
-    fn recv_bytes_dontwait(&mut self) -> zmq::Result<Vec<u8>> {
-        self.socket.recv_bytes(zmq::DONTWAIT)
+    fn recv_dontwait(&mut self) -> zmq::Result<zmq::Message> {
+        self.socket.recv_msg(zmq::DONTWAIT)
+    }
+
+    /// Only a confirmed final part makes it safe to reuse this socket.
+    fn drain_multipart(&mut self) -> bool {
+        for _ in 0..MULTIPART_DRAIN_LIMIT {
+            match self.recv_dontwait() {
+                Ok(part) if part.get_more() => continue,
+                Ok(_) => return true,
+                Err(_) => return false,
+            }
+        }
+        false
     }
 }
 
@@ -174,12 +199,18 @@ pub type ZmqRuntimeBackend = ZmqIpcBackend;
 ///
 /// ## Bounds
 ///
-/// [`parse_readout_packet`] enforces a
-/// maximum float count before resizing the decoded cache (default
+/// At initialization the SUB resolves the float limit (default
 /// [`DEFAULT_MAX_READOUT_FLOATS`](crate::zmq_readout::DEFAULT_MAX_READOUT_FLOATS),
 /// override via [`ENV_MAX_READOUT_FLOATS`](crate::zmq_readout::ENV_MAX_READOUT_FLOATS)).
-/// libzmq still allocates the raw received buffer; this cap applies only to the
-/// decoded `Vec<f32>`.
+/// Before connecting it sets `ZMQ_MAXMSGSIZE` to `8 + 4 * max_floats` bytes.
+/// [`parse_readout_packet`] uses the same limit for the socket's lifetime,
+/// including automatic reconnects. Call `reset()` then `initialize()` to
+/// pick up an environment change.
+///
+/// A readout must be a single frame. The SUB rejects a multipart message
+/// once and discards up to eight extra parts. If it cannot reach the end,
+/// it closes the socket to prevent a tail from becoming a readout. Call
+/// `initialize()` to resume.
 ///
 /// ## Reconnect and close behavior
 ///
@@ -240,7 +271,8 @@ impl ZmqIpcBackend {
         self.skipped_readouts
     }
 
-    /// Number of malformed readout frames rejected without changing the cache.
+    /// Number of malformed messages rejected by the backend. Each multipart
+    /// counts once. Frames dropped by libzmq before delivery are invisible.
     pub fn malformed_readouts(&self) -> u64 {
         self.malformed_readouts
     }
@@ -260,6 +292,8 @@ impl ZmqIpcBackend {
         endpoint: &str,
         cfg: ReconnectConfig,
     ) -> Result<(), BackendError> {
+        let max_floats = max_readout_float_limit();
+        let max_bytes = readout_max_bytes(max_floats)?;
         let socket = self
             .context
             .socket(zmq::SUB)
@@ -270,6 +304,9 @@ impl ZmqIpcBackend {
         socket
             .set_rcvhwm(READOUT_RCVHWM)
             .map_err(|e| BackendError::InitializationError(format!("ZMQ rcvhwm: {e}")))?;
+        socket
+            .set_maxmsgsize(max_bytes)
+            .map_err(|e| BackendError::InitializationError(format!("ZMQ maxmsgsize: {e}")))?;
         // Reconnect options must be applied before `connect`: libzmq reads
         // them when establishing each connection attempt, so setting them
         // afterwards would leave the first reconnect cycle at the old values.
@@ -284,7 +321,7 @@ impl ZmqIpcBackend {
                 "ZMQ connect to {endpoint}: {e} (is the IPC producer running?)"
             ))
         })?;
-        *self.lock_sub_socket() = Some(ExclusiveSocket { socket });
+        *self.lock_sub_socket() = Some(ExclusiveSocket { socket, max_floats });
         Ok(())
     }
 
@@ -340,24 +377,42 @@ impl ZmqIpcBackend {
         started.elapsed() >= RECEIVE_DRAIN_MAX_DURATION
     }
 
-    fn try_recv_readout_packet(&self) -> Result<Option<Vec<u8>>, BackendError> {
+    fn try_recv_readout_packet(&mut self) -> Result<Option<(i64, Vec<f32>)>, BackendError> {
         let mut guard = self.lock_sub_socket();
         let socket = guard.as_mut().ok_or_else(|| {
             BackendError::CommunicationError("SUB socket not connected".to_string())
         })?;
-        match socket.recv_bytes_dontwait() {
-            Ok(buf) => Ok(Some(buf)),
-            Err(zmq::Error::EAGAIN) => Ok(None),
-            Err(e) => Err(BackendError::CommunicationError(format!(
-                "ZMQ recv failed: {e}"
-            ))),
-        }
-    }
-
-    fn parse_received_readout(&mut self, buf: &[u8]) -> Result<(i64, Vec<f32>), BackendError> {
-        parse_readout_packet(buf, max_readout_float_limit()).inspect_err(|_| {
+        let frame = match socket.recv_dontwait() {
+            Ok(frame) => frame,
+            Err(zmq::Error::EAGAIN) => return Ok(None),
+            Err(e) => {
+                return Err(BackendError::CommunicationError(format!(
+                    "ZMQ recv failed: {e}"
+                )));
+            }
+        };
+        if frame.get_more() {
+            let drained = socket.drain_multipart();
+            if !drained {
+                *guard = None;
+            }
+            drop(guard);
+            self.initialized = drained;
             self.malformed_readouts = self.malformed_readouts.saturating_add(1);
-        })
+            let message = if drained {
+                "ZMQ readout must be a single frame"
+            } else {
+                "ZMQ multipart readout drain incomplete, SUB closed, call initialize()"
+            };
+            return Err(BackendError::CommunicationError(message.into()));
+        }
+        let max_floats = socket.max_floats;
+        drop(guard);
+        parse_readout_packet(&frame, max_floats)
+            .map(Some)
+            .inspect_err(|_| {
+                self.malformed_readouts = self.malformed_readouts.saturating_add(1);
+            })
     }
 
     fn receive_readout(&mut self) -> Result<Vec<f32>, BackendError> {
@@ -371,11 +426,10 @@ impl ZmqIpcBackend {
                 // for a later process_batch (or are dropped by RCVHWM).
                 break;
             }
-            let Some(buf) = self.try_recv_readout_packet()? else {
+            let Some(parsed) = self.try_recv_readout_packet()? else {
                 break;
             };
             received = received.saturating_add(1);
-            let parsed = self.parse_received_readout(&buf)?;
             if newest.replace(parsed).is_some() {
                 self.skipped_readouts = self.skipped_readouts.saturating_add(1);
             }
@@ -599,6 +653,84 @@ mod tests {
             }
         }
         panic!("ZMQ subscription did not become ready");
+    }
+
+    // Inproc queues sends synchronously. Wait for the subscription so the
+    // entire test sequence is available before the first process_batch.
+    fn queued_readouts() -> (zmq::Socket, ZmqIpcBackend) {
+        let endpoint = format!("inproc://{}", unique_test_endpoint());
+        let publisher = shared_context().socket(zmq::XPUB).unwrap();
+        publisher.set_rcvtimeo(1000).unwrap();
+        publisher.bind(&endpoint).unwrap();
+        let mut backend = ZmqIpcBackend::new();
+        backend.initialize_at(&endpoint).unwrap();
+        assert_eq!(publisher.recv_bytes(0).unwrap(), [1]);
+        backend
+            .ingest_readout_packet(&make_packet(1, &[1.0]))
+            .unwrap();
+        (publisher, backend)
+    }
+
+    #[test]
+    fn readout_sub_caps_wire_bytes_at_connect() {
+        let mut backend = ZmqIpcBackend::new();
+        backend.initialize_at(&unique_test_endpoint()).unwrap();
+        let guard = backend.lock_sub_socket();
+        let socket = &guard.as_ref().unwrap().socket;
+        assert_eq!(
+            socket.get_maxmsgsize().unwrap(),
+            8 + 4 * max_readout_float_limit() as i64
+        );
+    }
+
+    #[test]
+    fn readout_sub_closes_if_multipart_exceeds_drain_limit() {
+        let (publisher, mut backend) = queued_readouts();
+        publisher
+            .send_multipart(vec![make_packet(9, &[9.0]); MULTIPART_DRAIN_LIMIT + 2], 0)
+            .unwrap();
+        assert!(matches!(
+            backend.process_batch(&[]),
+            Err(BackendError::CommunicationError(_))
+        ));
+        assert!(backend.lock_sub_socket().is_none());
+        assert!(matches!(
+            backend.process_batch(&[]),
+            Err(BackendError::InitializationError(_))
+        ));
+        assert_eq!(backend.readout_cache_snapshot_for_tests(), (1, vec![1.0]));
+        assert_eq!(backend.malformed_readouts(), 1);
+        backend.initialize_at(&unique_test_endpoint()).unwrap();
+        assert_eq!(backend.process_batch(&[]).unwrap(), vec![1.0]);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn readout_sub_rejects_unrepresentable_wire_limit() {
+        let largest = (i64::MAX as usize - 8) / 4;
+        assert_eq!(readout_max_bytes(largest).unwrap(), i64::MAX - 3);
+        for limit in [largest + 1, usize::MAX] {
+            assert!(matches!(
+                readout_max_bytes(limit),
+                Err(BackendError::InitializationError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn readout_sub_rejects_multipart_and_drains_valid_looking_tails() {
+        let (publisher, mut backend) = queued_readouts();
+        publisher
+            .send_multipart([make_packet(2, &[2.0]), make_packet(3, &[3.0])], 0)
+            .unwrap();
+        let result = backend.process_batch(&[]);
+        assert_eq!(backend.readout_cache_snapshot_for_tests(), (1, vec![1.0]));
+        assert!(matches!(result, Err(BackendError::CommunicationError(_))));
+        assert_eq!(backend.process_batch(&[]).unwrap(), vec![1.0]);
+        assert_eq!(backend.malformed_readouts(), 1);
+        assert_eq!(backend.skipped_readouts(), 0);
+        publisher.send(make_packet(4, &[4.0]), 0).unwrap();
+        assert_eq!(backend.process_batch(&[]).unwrap(), vec![4.0]);
     }
 
     /// Send `packet` (with `tick`) until the backend observes that tick or the
@@ -847,22 +979,18 @@ mod tests {
 
     #[test]
     fn over_limit_frame_in_drained_burst_fails_closed() {
-        let (publisher, mut backend) = connected_pub_sub();
+        // Inproc bypasses the wire decoder's MAXMSGSIZE check, so this
+        // still exercises the parser's independent float limit.
+        let (publisher, mut backend) = queued_readouts();
         let before = backend.readout_cache_snapshot_for_tests();
         let max_floats = max_readout_float_limit();
         publisher
             .send(make_packet(2, &vec![0.0; max_floats + 1]), 0)
             .unwrap();
-        assert!(
-            wait_until(Duration::from_millis(500), || {
-                match backend.process_batch(&[]) {
-                    Err(BackendError::InvalidInput(_)) => true,
-                    Ok(_) => false,
-                    Err(e) => panic!("unexpected error: {e:?}"),
-                }
-            }),
-            "timed out waiting for over-limit frame"
-        );
+        assert!(matches!(
+            backend.process_batch(&[]),
+            Err(BackendError::InvalidInput(_))
+        ));
         assert_eq!(backend.readout_cache_snapshot_for_tests(), before);
         assert_eq!(backend.malformed_readouts(), 1);
     }
@@ -888,7 +1016,7 @@ mod tests {
 
     #[test]
     fn missing_sub_socket_reports_communication_error() {
-        let backend = ZmqIpcBackend::new();
+        let mut backend = ZmqIpcBackend::new();
         assert!(matches!(
             backend.try_recv_readout_packet(),
             Err(BackendError::CommunicationError(_))

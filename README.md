@@ -137,12 +137,19 @@ from a historical **16 readouts + 4 modulator scores** layout — the backend do
 not auto-split or reject all 88-byte packets on that basis (see
 `NeuromodulatorSnapshot` rustdoc).
 
-Before resizing the decoded cache, `parse_readout_packet` rejects truncated or
-misaligned payloads (`CommunicationError`) and counts above a cap
-(`InvalidInput`). Default cap: **1024 floats** (~4 KiB payload), override with
-`CORPUS_IPC_ZMQ_MAX_READOUT_FLOATS`. This bounds decoded memory only; libzmq
-still allocates the raw received buffer. Non-blocking recv returns the cached
-readout on `EAGAIN` (no error).
+The SUB reads `CORPUS_IPC_ZMQ_MAX_READOUT_FLOATS` at initialization (default
+**1024 floats**). Before connecting it sets `ZMQ_MAXMSGSIZE` to
+`8 + 4 * max_floats` bytes (4104 by default). On IPC and TCP, libzmq rejects
+oversized frames before allocating the full payload and disconnects the peer.
+The backend cannot count those drops. The parser independently rejects
+truncated or misaligned packets (`CommunicationError`) and excess floats
+(`InvalidInput`). Both limits stay fixed across automatic reconnects.
+Call `reset()` then `initialize()` to apply a changed environment value.
+
+Each readout occupies one frame. A multipart message produces one
+`CommunicationError` and counts once as malformed. The SUB discards up to
+eight extra parts. If it cannot reach the end, it closes the socket so no
+tail can become a readout. Call `initialize()` to resume.
 
 Golden little-endian fixtures and a SHA-256 manifest live under
 `test-vectors/zmq/` (repo-only, not in the crates.io allow-list).
