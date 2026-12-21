@@ -393,8 +393,8 @@ impl ZmqIpcBackend {
         *self.lock_sub_socket() = Some(ExclusiveSocket {
             socket,
             max_floats,
+            peer_available: monitor.is_none(),
             monitor,
-            peer_available: true,
         });
         Ok(())
     }
@@ -493,6 +493,11 @@ impl ZmqIpcBackend {
     }
 
     fn receive_readout(&mut self) -> Result<Vec<f32>, BackendError> {
+        // Keep the monitor moving for callers that only process readouts.
+        // The library still serves its cache while libzmq reconnects.
+        if let Some(socket) = self.lock_sub_socket().as_mut() {
+            socket.peer_available();
+        }
         let started = Instant::now();
         self.receive_readout_with_budget(|received| Self::drain_budget_exhausted(received, started))
     }
@@ -896,6 +901,7 @@ mod tests {
         backend
             .initialize_at(&endpoint)
             .expect("connect is asynchronous before the publisher binds");
+        assert!(!backend.is_initialized());
         assert!(
             backend.process_batch(&[]).unwrap().is_empty(),
             "no publisher yet: empty cache on EAGAIN"
@@ -910,6 +916,10 @@ mod tests {
             "timed out waiting for libzmq reconnect after late publisher bind"
         );
         assert_eq!(backend.last_readout, vec![7.0]);
+        assert!(wait_until(Duration::from_secs(5), || {
+            backend.process_batch(&[]).unwrap();
+            backend.lock_sub_socket().as_ref().unwrap().peer_available
+        }));
     }
 
     /// The publisher is dropped and a fresh PUB binds the same IPC endpoint;

@@ -205,8 +205,15 @@ fn with_initialized_backend<R>(
     // Check the flag under the backend lock: /reset and /initialize update it
     // while holding the same lock, so gate and operation stay serialized and
     // a concurrent reset cannot sneak between the check and the call.
-    if !state.initialized.load(Ordering::SeqCst) || !backend.is_initialized() {
+    if !state.initialized.load(Ordering::SeqCst) {
         return Err(ApiError::not_initialized());
+    }
+    if !backend.is_initialized() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "not_initialized",
+            "backend session unavailable. Retry while the publisher reconnects. If the session terminated, call POST /reset then POST /initialize.",
+        ));
     }
     f(&mut backend).map_err(|e| backend_error(&e))
 }
