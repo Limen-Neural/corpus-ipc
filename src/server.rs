@@ -300,6 +300,31 @@ mod session_tests {
     }
 
     #[test]
+    fn session_backend_lifecycle_tracks_initialization() {
+        let state = AppState::new(Box::new(DisconnectingBackend(false)));
+        assert_eq!(
+            with_initialized_backend(&state, |backend| backend.save_state("unused"))
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+        {
+            let mut backend = state.lock_backend().unwrap();
+            backend.initialize(None).unwrap();
+            assert!(backend.get_spike_states().is_empty());
+            state.initialized.store(true, Ordering::SeqCst);
+        }
+        with_initialized_backend(&state, |backend| backend.save_state("unused")).unwrap();
+        state.lock_backend().unwrap().reset().unwrap();
+        assert_eq!(
+            with_initialized_backend(&state, |backend| backend.save_state("unused"))
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[test]
     fn closed_session_clears_the_rest_gate() {
         let state = AppState::new(Box::new(DisconnectingBackend(true)));
         state.initialized.store(true, Ordering::SeqCst);
