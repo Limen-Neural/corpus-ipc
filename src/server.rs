@@ -39,8 +39,8 @@ use crate::{BackendError, IpcBackend};
 /// server-observed initialized flag.
 ///
 /// The 409 gate requires both this flag and the backend's session status.
-/// The flag is set after successful initialization and cleared on reset or
-/// when the backend reports a closed session.
+/// The flag is set after successful initialization and cleared on reset.
+/// The backend can report temporary unavailability while reconnecting.
 pub struct AppState {
     backend: Mutex<Box<dyn IpcBackend>>,
     initialized: AtomicBool,
@@ -206,14 +206,9 @@ fn with_initialized_backend<R>(
     // while holding the same lock, so gate and operation stay serialized and
     // a concurrent reset cannot sneak between the check and the call.
     if !state.initialized.load(Ordering::SeqCst) || !backend.is_initialized() {
-        state.initialized.store(false, Ordering::SeqCst);
         return Err(ApiError::not_initialized());
     }
-    let result = f(&mut backend);
-    if !backend.is_initialized() {
-        state.initialized.store(false, Ordering::SeqCst);
-    }
-    result.map_err(|e| backend_error(&e))
+    f(&mut backend).map_err(|e| backend_error(&e))
 }
 
 // ---------- Handlers ----------
@@ -325,12 +320,15 @@ mod session_tests {
     }
 
     #[test]
-    fn closed_session_clears_the_rest_gate() {
+    fn unavailable_session_blocks_rest_until_it_recovers() {
         let state = AppState::new(Box::new(DisconnectingBackend(true)));
         state.initialized.store(true, Ordering::SeqCst);
         let first = with_initialized_backend(&state, |backend| backend.process_batch(&[]));
         assert_eq!(first.unwrap_err().status, StatusCode::BAD_GATEWAY);
         let next = with_initialized_backend(&state, |backend| backend.save_state("ignored"));
         assert_eq!(next.unwrap_err().status, StatusCode::CONFLICT);
+        // Model a transport recovering without a new HTTP initialize request.
+        state.lock_backend().unwrap().initialize(None).unwrap();
+        with_initialized_backend(&state, |backend| backend.save_state("ignored")).unwrap();
     }
 }
