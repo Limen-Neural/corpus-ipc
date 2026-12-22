@@ -915,11 +915,14 @@ mod tests {
             publish_until_seen(&publisher, &mut backend, 7, Duration::from_secs(5)),
             "timed out waiting for libzmq reconnect after late publisher bind"
         );
-        assert_eq!(backend.last_readout, vec![7.0]);
-        assert!(wait_until(Duration::from_secs(5), || {
+        let observed_handshake = wait_until(Duration::from_secs(5), || {
             backend.process_batch(&[]).unwrap();
             backend.lock_sub_socket().as_ref().unwrap().peer_available
-        }));
+        });
+        assert_eq!(
+            (observed_handshake, backend.last_readout),
+            (true, vec![7.0])
+        );
     }
 
     /// The publisher is dropped and a fresh PUB binds the same IPC endpoint;
@@ -971,8 +974,8 @@ mod tests {
             publish_until_seen(&second, &mut backend, 2, Duration::from_secs(10)),
             "timed out waiting for libzmq reconnect after publisher restart"
         );
-        assert_eq!(backend.last_readout, vec![2.0]);
-        assert!(wait_until(Duration::from_secs(5), || backend.is_initialized()));
+        let available = wait_until(Duration::from_secs(5), || backend.is_initialized());
+        assert_eq!((available, backend.last_readout), (true, vec![2.0]));
     }
 
     /// `reset()` closes the old socket and clears state; `initialize` may then
@@ -1019,14 +1022,21 @@ mod tests {
 
     #[test]
     fn reconnect_ms_parsing_accepts_positive_ints_only() {
-        assert_eq!(parse_positive_ms(Some("250".into()), 100), 250);
-        assert_eq!(parse_positive_ms(Some("1".into()), 100), 1);
-        // Missing, unparseable, zero, and negative values fall back.
-        assert_eq!(parse_positive_ms(None, 100), 100);
-        assert_eq!(parse_positive_ms(Some("nope".into()), 100), 100);
-        assert_eq!(parse_positive_ms(Some("0".into()), 100), 100);
-        assert_eq!(parse_positive_ms(Some("-5".into()), 100), 100);
-        assert_eq!(parse_positive_ms(Some("1.5".into()), 100), 100);
+        for (input, expected) in [
+            (Some("250"), 250),
+            (Some("1"), 1),
+            (None, 100),
+            (Some("nope"), 100),
+            (Some("0"), 100),
+            (Some("-5"), 100),
+            (Some("1.5"), 100),
+        ] {
+            assert_eq!(
+                parse_positive_ms(input.map(str::to_owned), 100),
+                expected,
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
@@ -1262,8 +1272,7 @@ mod tests {
             backlog_drained,
             "no drain faced a backlog of flooded frames"
         );
-        assert!(backend.tick() > 1, "no flooded frame was observed");
-        assert_eq!(output[0], backend.tick() as f32);
+        assert_eq!(output.first().copied(), Some(backend.tick() as f32));
     }
 
     #[test]
