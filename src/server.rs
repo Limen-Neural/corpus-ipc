@@ -38,10 +38,9 @@ use crate::{BackendError, IpcBackend};
 /// Shareable REST application state: one backend behind a mutex plus the
 /// server-observed initialized flag.
 ///
-/// The flag is authoritative for the 409 gate: it is set only after a
-/// successful `initialize` and cleared after a successful `reset`, matching
-/// the `IpcBackend` reset contract (connection-oriented backends drop their
-/// initialized state on reset).
+/// The 409 gate requires both this flag and the backend's session status.
+/// The flag is set after successful initialization and cleared on reset.
+/// The backend can report temporary unavailability while reconnecting.
 pub struct AppState {
     backend: Mutex<Box<dyn IpcBackend>>,
     initialized: AtomicBool,
@@ -209,6 +208,13 @@ fn with_initialized_backend<R>(
     if !state.initialized.load(Ordering::SeqCst) {
         return Err(ApiError::not_initialized());
     }
+    if !backend.is_initialized() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "not_initialized",
+            "backend session unavailable. Retry while the publisher reconnects. If the session terminated, call POST /reset then POST /initialize.",
+        ));
+    }
     f(&mut backend).map_err(|e| backend_error(&e))
 }
 
@@ -263,4 +269,73 @@ async fn reset(State(state): State<Arc<AppState>>) -> ApiResult<Json<AckRes>> {
         ok: true,
         message: "reset",
     }))
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    struct DisconnectingBackend(bool);
+
+    impl IpcBackend for DisconnectingBackend {
+        fn is_initialized(&self) -> bool {
+            self.0
+        }
+        fn initialize(&mut self, _: Option<&str>) -> Result<(), BackendError> {
+            self.0 = true;
+            Ok(())
+        }
+        fn process_batch(&mut self, _: &[f32]) -> Result<Vec<f32>, BackendError> {
+            self.0 = false;
+            Err(BackendError::CommunicationError("connection closed".into()))
+        }
+        fn save_state(&self, _: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn get_spike_states(&self) -> Vec<bool> {
+            vec![]
+        }
+        fn reset(&mut self) -> Result<(), BackendError> {
+            self.0 = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn session_backend_lifecycle_tracks_initialization() {
+        let state = AppState::new(Box::new(DisconnectingBackend(false)));
+        assert_eq!(
+            with_initialized_backend(&state, |backend| backend.save_state("unused"))
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+        {
+            let mut backend = state.lock_backend().unwrap();
+            backend.initialize(None).unwrap();
+            assert!(backend.get_spike_states().is_empty());
+            state.initialized.store(true, Ordering::SeqCst);
+        }
+        with_initialized_backend(&state, |backend| backend.save_state("unused")).unwrap();
+        state.lock_backend().unwrap().reset().unwrap();
+        assert_eq!(
+            with_initialized_backend(&state, |backend| backend.save_state("unused"))
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[test]
+    fn unavailable_session_blocks_rest_until_it_recovers() {
+        let state = AppState::new(Box::new(DisconnectingBackend(true)));
+        state.initialized.store(true, Ordering::SeqCst);
+        let first = with_initialized_backend(&state, |backend| backend.process_batch(&[]));
+        assert_eq!(first.unwrap_err().status, StatusCode::BAD_GATEWAY);
+        let next = with_initialized_backend(&state, |backend| backend.save_state("ignored"));
+        assert_eq!(next.unwrap_err().status, StatusCode::CONFLICT);
+        // Model a transport recovering without a new HTTP initialize request.
+        state.lock_backend().unwrap().initialize(None).unwrap();
+        with_initialized_backend(&state, |backend| backend.save_state("ignored")).unwrap();
+    }
 }

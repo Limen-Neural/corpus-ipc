@@ -45,9 +45,16 @@ diagnostic text that may change between releases.
 | 400 Bad Request | `bad_request` | Malformed JSON or unreadable request body |
 | 415 Unsupported Media Type | `unsupported_media_type` | Missing or non-JSON `Content-Type` on a body endpoint |
 | 422 Unprocessable Entity | `invalid_input` | Well-formed JSON that fails schema validation (missing/wrong-typed fields) or `BackendError::InvalidInput` |
-| 409 Conflict | `not_initialized` | `/process` or `/save_state` before a successful `/initialize`, or after `/reset` |
+| 409 Conflict | `not_initialized` | `/process` or `/save_state` before initialization, after reset, or while the backend session is unavailable |
 | 502 Bad Gateway | `backend_error` | Backend initialization, processing, model-I/O, or communication failure |
 | 500 Internal Server Error | `internal_error` | Service-internal failure (e.g. poisoned backend lock) |
+
+For ZMQ over IPC and TCP, initialization starts an asynchronous connection.
+Retry the request after the publisher connects or reconnects. If libzmq
+terminates the session, such as after rejecting an oversized frame, correct
+the publisher and call `POST /reset` followed by `POST /initialize`.
+For `inproc://`, libzmq provides no peer handshake monitor. The gate tracks
+the local subscriber lifecycle and can return cached readouts without a publisher.
 
 ## Lifecycle and reset semantics
 

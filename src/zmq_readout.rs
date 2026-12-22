@@ -2,9 +2,8 @@
 
 //! Pure parser for ZMQ SUB readout packets (`i64` tick + `N × f32` LE payload).
 //!
-//! Used by [`crate::ZmqIpcBackend`] and conformance tests. This layer bounds the
-//! **decoded** float vector only; libzmq still allocates the raw `recv_bytes`
-//! buffer before parsing runs.
+//! This parser bounds the decoded float vector. [`crate::ZmqIpcBackend`]
+//! also sets a wire frame limit on its SUB socket before connecting.
 
 use crate::BackendError;
 

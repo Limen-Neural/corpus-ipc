@@ -253,12 +253,8 @@ async fn zmq_router_enforces_lifecycle_gate() -> TestResult {
     // Reset is idempotent even before initialize.
     let (status, body) = post_json(app.clone(), "/reset", "{}").await;
     assert_eq!(status, 200, "body: {body}");
-    // Connecting the SUB socket does not require a live publisher; the
-    // subsequent /process drains to EAGAIN and returns the empty cache.
-    let (status, body) = post_json(app.clone(), "/initialize", "{}").await;
-    assert_eq!(status, 200, "body: {body}");
+    // The backend's isolated late-publisher test covers the handshake.
     let (status, body) = post_json(app, "/process", r#"{"inputs": [1.0]}"#).await;
-    assert_eq!(status, 200, "body: {body}");
-    assert_eq!(body["ok"], true);
+    assert_error_envelope(status, &body, 409, "not_initialized");
     Ok(())
 }
