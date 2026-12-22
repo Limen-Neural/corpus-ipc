@@ -70,6 +70,20 @@ struct ExclusiveSocket {
     peer_available: bool,
 }
 
+impl Drop for ExclusiveSocket {
+    fn drop(&mut self) {
+        if self.monitor.is_some() {
+            // Stop the writer before the reader closes. Socket close is
+            // asynchronous and monitor writes can block libzmq's I/O thread.
+            // SAFETY: this live socket is exclusively owned. A null endpoint
+            // unregisters its monitor without taking ownership of the socket.
+            unsafe {
+                zmq_sys::zmq_socket_monitor(self.socket.as_mut_ptr(), std::ptr::null(), 0);
+            }
+        }
+    }
+}
+
 fn monitor_peer(context: &zmq::Context, socket: &zmq::Socket) -> zmq::Result<zmq::Socket> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let endpoint = format!(
@@ -385,17 +399,18 @@ impl ZmqIpcBackend {
                 BackendError::InitializationError(format!("ZMQ readout monitor: {e}"))
             })?)
         };
-        socket.connect(endpoint).map_err(|e| {
-            BackendError::InitializationError(format!(
-                "ZMQ connect to {endpoint}: {e} (is the IPC producer running?)"
-            ))
-        })?;
-        *self.lock_sub_socket() = Some(ExclusiveSocket {
+        let subscriber = ExclusiveSocket {
             socket,
             max_floats,
             peer_available: monitor.is_none(),
             monitor,
-        });
+        };
+        subscriber.socket.connect(endpoint).map_err(|e| {
+            BackendError::InitializationError(format!(
+                "ZMQ connect to {endpoint}: {e} (is the IPC producer running?)"
+            ))
+        })?;
+        *self.lock_sub_socket() = Some(subscriber);
         Ok(())
     }
 
@@ -947,6 +962,7 @@ mod tests {
     }
 
     fn publisher_restart_on_same_endpoint_recovers(context: &zmq::Context, first: zmq::Socket) {
+        first.set_linger(0).unwrap();
         let endpoint = first
             .get_last_endpoint()
             .unwrap()
@@ -959,11 +975,12 @@ mod tests {
                 publish_until_seen(&first, &mut backend, 1, Duration::from_secs(5)),
                 "timed out waiting for the first publisher"
             );
-            // `Drop` runs `zmq_close` with default linger; the SUB socket's
-            // peer is now gone and libzmq starts the reconnect backoff.
             drop(first);
         }
-        assert!(wait_until(Duration::from_secs(5), || !backend.is_initialized()));
+        assert!(wait_until(Duration::from_secs(5), || {
+            backend.process_batch(&[]).unwrap();
+            !backend.is_initialized()
+        }));
 
         let second = context.socket(zmq::PUB).unwrap();
         // `zmq_close` tears the old binding down on a libzmq I/O thread, so a
