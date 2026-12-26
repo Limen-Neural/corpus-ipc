@@ -142,17 +142,23 @@ fn read_peer_events(monitor: zmq::Socket, state: &PeerMonitorState) {
             Err(zmq::Error::EAGAIN | zmq::Error::EINTR) => continue,
             Err(_) => break,
         };
-        if let Some([first, second, ..]) = parts.first().map(Vec::as_slice) {
-            let readiness = match zmq::SocketEvent::from_raw(u16::from_ne_bytes([*first, *second]))
-            {
-                zmq::SocketEvent::CONNECTED => PEER_CONNECTED,
-                zmq::SocketEvent::HANDSHAKE_SUCCEEDED => PEER_READY,
-                _ => PEER_DISCONNECTED,
-            };
-            state.readiness.store(readiness, Ordering::Relaxed);
-        }
+        let Some([first, second, ..]) = parts.first().map(Vec::as_slice) else {
+            continue;
+        };
+        state.readiness.store(
+            peer_event_readiness(u16::from_ne_bytes([*first, *second])),
+            Ordering::Relaxed,
+        );
     }
     state.readiness.store(PEER_DISCONNECTED, Ordering::Relaxed);
+}
+
+fn peer_event_readiness(event: u16) -> u8 {
+    match zmq::SocketEvent::from_raw(event) {
+        zmq::SocketEvent::CONNECTED => PEER_CONNECTED,
+        zmq::SocketEvent::HANDSHAKE_SUCCEEDED => PEER_READY,
+        _ => PEER_DISCONNECTED,
+    }
 }
 
 const READOUT_RCVHWM: i32 = 16;
