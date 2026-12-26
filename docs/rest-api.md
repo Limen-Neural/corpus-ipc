@@ -50,6 +50,8 @@ diagnostic text that may change between releases.
 | 500 Internal Server Error | `internal_error` | Service-internal failure (e.g. poisoned backend lock) |
 
 For ZMQ over IPC and TCP, initialization starts an asynchronous connection.
+ZMTP 1.0 and 2.0 publishers become ready when their first readout is queued,
+because those protocol versions do not emit the handshake-success event.
 Retry the request after the publisher connects or reconnects. If libzmq
 terminates the session, such as after rejecting an oversized frame, correct
 the publisher and call `POST /reset` followed by `POST /initialize`.

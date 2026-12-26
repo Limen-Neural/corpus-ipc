@@ -243,6 +243,51 @@ async fn poisoned_backend_lock_maps_to_500() -> TestResult {
 // ---------- ZMQ backend router exercise (feature `zmq`) ----------
 
 #[cfg(feature = "zmq")]
+fn wait_for_rest_test_child(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> TestResult {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            assert!(
+                status.success(),
+                "REST lifecycle subprocess exited with {status}"
+            );
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            // It may exit on its own between try_wait and kill.
+            let killed = child.kill();
+            let status = child.wait()?;
+            return Err(format!(
+                "REST lifecycle subprocess exceeded {timeout:?}: {status} (kill: {killed:?})"
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "zmq")]
+#[test]
+fn rest_test_child_timeout() -> TestResult {
+    const SLEEP_CHILD: &str = "CORPUS_IPC_TEST_SLEEP_CHILD";
+    if std::env::var_os(SLEEP_CHILD).is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        return Ok(());
+    }
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "rest_test_child_timeout"])
+        .env(SLEEP_CHILD, "1")
+        .spawn()?;
+    let timeout = std::time::Duration::from_millis(100);
+    let error = wait_for_rest_test_child(child, timeout).unwrap_err();
+    assert!(error.to_string().contains("subprocess exceeded 100ms"));
+    Ok(())
+}
+
+#[cfg(feature = "zmq")]
 #[tokio::test]
 async fn zmq_router_enforces_lifecycle_gate() -> TestResult {
     const TEST_ENDPOINT: &str = "CORPUS_IPC_TEST_REST_ENDPOINT";
@@ -262,14 +307,8 @@ async fn zmq_router_enforces_lifecycle_gate() -> TestResult {
             .env_remove("CORPUS_IPC_ZMQ_MAX_READOUT_FLOATS")
             .env_remove("CORPUS_IPC_ZMQ_RECONNECT_IVL_MS")
             .env_remove("CORPUS_IPC_ZMQ_RECONNECT_IVL_MAX_MS")
-            .output()?;
-        assert!(
-            child.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
-        return Ok(());
+            .spawn()?;
+        return wait_for_rest_test_child(child, std::time::Duration::from_secs(15));
     };
     #[allow(deprecated)]
     let app = router(BackendFactory::create(BackendType::ZmqIpc));

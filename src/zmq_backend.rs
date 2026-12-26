@@ -48,7 +48,7 @@
 //!   even while callers are idle. Teardown unregisters the writer before
 //!   signaling and joining the reader.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -75,9 +75,13 @@ struct ExclusiveSocket {
 
 #[derive(Default)]
 struct PeerMonitorState {
-    available: AtomicBool,
+    readiness: AtomicU8,
     stop: AtomicBool,
 }
+
+const PEER_DISCONNECTED: u8 = 0;
+const PEER_CONNECTED: u8 = 1;
+const PEER_READY: u8 = 2;
 
 struct PeerMonitor {
     state: Arc<PeerMonitorState>,
@@ -113,8 +117,9 @@ fn monitor_peer(context: &zmq::Context, socket: &zmq::Socket) -> Result<PeerMoni
     monitor.set_linger(0).map_err(setup_error)?;
     // Wake periodically so teardown can join an idle reader.
     monitor.set_rcvtimeo(25).map_err(setup_error)?;
-    let events =
-        zmq::SocketEvent::HANDSHAKE_SUCCEEDED.to_raw() | zmq::SocketEvent::DISCONNECTED.to_raw();
+    let events = zmq::SocketEvent::CONNECTED.to_raw()
+        | zmq::SocketEvent::HANDSHAKE_SUCCEEDED.to_raw()
+        | zmq::SocketEvent::DISCONNECTED.to_raw();
     socket
         .monitor(&endpoint, i32::from(events))
         .map_err(setup_error)?;
@@ -138,12 +143,16 @@ fn read_peer_events(monitor: zmq::Socket, state: &PeerMonitorState) {
             Err(_) => break,
         };
         if let Some([first, second, ..]) = parts.first().map(Vec::as_slice) {
-            let available = u16::from_ne_bytes([*first, *second])
-                == zmq::SocketEvent::HANDSHAKE_SUCCEEDED.to_raw();
-            state.available.store(available, Ordering::Relaxed);
+            let readiness = match zmq::SocketEvent::from_raw(u16::from_ne_bytes([*first, *second]))
+            {
+                zmq::SocketEvent::CONNECTED => PEER_CONNECTED,
+                zmq::SocketEvent::HANDSHAKE_SUCCEEDED => PEER_READY,
+                _ => PEER_DISCONNECTED,
+            };
+            state.readiness.store(readiness, Ordering::Relaxed);
         }
     }
-    state.available.store(false, Ordering::Relaxed);
+    state.readiness.store(PEER_DISCONNECTED, Ordering::Relaxed);
 }
 
 const READOUT_RCVHWM: i32 = 16;
@@ -219,9 +228,26 @@ fn reconnect_config_from_env() -> ReconnectConfig {
 
 impl ExclusiveSocket {
     fn peer_available(&self) -> bool {
-        self.monitor
-            .as_ref()
-            .is_none_or(|monitor| monitor.state.available.load(Ordering::Relaxed))
+        let Some(monitor) = &self.monitor else {
+            return true;
+        };
+        let readiness = &monitor.state.readiness;
+        // libzmq's ZMTP 1.0 and 2.0 paths do not emit HANDSHAKE_SUCCEEDED.
+        // A readable frame proves the decoder is active without consuming it.
+        if readiness.load(Ordering::Relaxed) == PEER_CONNECTED
+            && self
+                .socket
+                .get_events()
+                .is_ok_and(|events| events.contains(zmq::POLLIN))
+        {
+            let _ = readiness.compare_exchange(
+                PEER_CONNECTED,
+                PEER_READY,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        readiness.load(Ordering::Relaxed) == PEER_READY
     }
 
     fn recv_dontwait(&mut self) -> zmq::Result<zmq::Message> {
@@ -1079,6 +1105,50 @@ mod tests {
                 expected,
                 "{input:?}"
             );
+        }
+    }
+
+    #[test]
+    fn legacy_publishers_are_ready_after_the_first_readout() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        // ZMTP 1.0 sends an empty identity as a short frame. ZMTP 2.0
+        // sends a versioned PUB greeting followed by an empty identity.
+        let v1 = [1, 0, 13, 0];
+        let v2 = [0xff, 0, 0, 0, 0, 0, 0, 0, 1, 0x7f, 1, 1, 0, 0, 0, 12];
+        for prefix in [v1.as_slice(), v2.as_slice()] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut backend = ZmqIpcBackend::new();
+            backend
+                .initialize_at(&format!("tcp://{}", listener.local_addr().unwrap()))
+                .unwrap();
+            let mut peer = None;
+            assert!(wait_until(Duration::from_secs(2), || {
+                peer = listener.accept().ok().map(|(stream, _)| stream);
+                peer.is_some()
+            }));
+            let mut peer = peer.unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert!(
+                !backend.is_initialized(),
+                "TCP connect alone must not open the gate"
+            );
+            peer.write_all(prefix).unwrap();
+            peer.write_all(&make_packet(5, &[0.5])).unwrap();
+            assert!(
+                wait_until(Duration::from_secs(2), || backend.is_initialized()),
+                "legacy prefix {prefix:?}"
+            );
+            assert_eq!(backend.process_batch(&[]).unwrap(), vec![0.5]);
+            assert!(
+                backend.is_initialized(),
+                "readiness must persist after draining the frame"
+            );
+            drop(peer);
+            assert!(wait_until(Duration::from_secs(2), || !backend.is_initialized()));
         }
     }
 
