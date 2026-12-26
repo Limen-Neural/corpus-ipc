@@ -245,6 +245,32 @@ async fn poisoned_backend_lock_maps_to_500() -> TestResult {
 #[cfg(feature = "zmq")]
 #[tokio::test]
 async fn zmq_router_enforces_lifecycle_gate() -> TestResult {
+    const TEST_ENDPOINT: &str = "CORPUS_IPC_TEST_REST_ENDPOINT";
+    let Ok(endpoint) = std::env::var(TEST_ENDPOINT) else {
+        // Scope endpoint and readout configuration to the child process.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("tcp://{}", listener.local_addr()?);
+        drop(listener);
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "zmq_router_enforces_lifecycle_gate",
+                "--nocapture",
+            ])
+            .env(TEST_ENDPOINT, &endpoint)
+            .env("CORPUS_IPC_ZMQ_READOUT_IPC", &endpoint)
+            .env_remove("CORPUS_IPC_ZMQ_MAX_READOUT_FLOATS")
+            .env_remove("CORPUS_IPC_ZMQ_RECONNECT_IVL_MS")
+            .env_remove("CORPUS_IPC_ZMQ_RECONNECT_IVL_MAX_MS")
+            .output()?;
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return Ok(());
+    };
     #[allow(deprecated)]
     let app = router(BackendFactory::create(BackendType::ZmqIpc));
     // The 409 gate is transport-independent.
@@ -253,8 +279,35 @@ async fn zmq_router_enforces_lifecycle_gate() -> TestResult {
     // Reset is idempotent even before initialize.
     let (status, body) = post_json(app.clone(), "/reset", "{}").await;
     assert_eq!(status, 200, "body: {body}");
-    // The backend's isolated late-publisher test covers the handshake.
-    let (status, body) = post_json(app, "/process", r#"{"inputs": [1.0]}"#).await;
+    let (status, body) = post_json(app.clone(), "/initialize", "{}").await;
+    assert_eq!(status, 200, "body: {body}");
+    let (status, body) = post_json(app.clone(), "/process", r#"{"inputs": []}"#).await;
     assert_error_envelope(status, &body, 409, "not_initialized");
+
+    let context = zmq::Context::new();
+    let publisher = context.socket(zmq::PUB)?;
+    publisher.set_linger(0)?;
+    publisher.bind(&endpoint)?;
+    let mut frame = 1i64.to_le_bytes().to_vec();
+    frame.extend_from_slice(&0.5f32.to_le_bytes());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        publisher.send(frame.as_slice(), 0)?;
+        let (status, body) = post_json(app.clone(), "/process", r#"{"inputs": []}"#).await;
+        if status == 200 && body["output"] == json!([0.5]) {
+            break;
+        }
+        assert!(
+            status == 200 || status == 409,
+            "status: {status}, body: {body}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "readout did not arrive"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (status, body) = post_json(app, "/reset", "{}").await;
+    assert_eq!(status, 200, "body: {body}");
     Ok(())
 }

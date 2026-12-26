@@ -44,9 +44,13 @@
 //! - **Drop / reset**: `reset` drops the socket under the mutex. `Drop` of
 //!   the backend closes it through exclusive ownership (`zmq::Socket`'s
 //!   `Drop` calls `zmq_close`).
+//! - **Peer monitoring**: a dedicated reader consumes libzmq monitor events
+//!   even while callers are idle. Teardown unregisters the writer before
+//!   signaling and joining the reader.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::zmq_context::shared_context;
@@ -66,37 +70,80 @@ const DEFAULT_READOUT_IPC: &str = "ipc:///tmp/corpus_ipc_readout.ipc";
 struct ExclusiveSocket {
     socket: zmq::Socket,
     max_floats: usize,
-    monitor: Option<zmq::Socket>,
-    peer_available: bool,
+    monitor: Option<PeerMonitor>,
+}
+
+#[derive(Default)]
+struct PeerMonitorState {
+    available: AtomicBool,
+    stop: AtomicBool,
+}
+
+struct PeerMonitor {
+    state: Arc<PeerMonitorState>,
+    reader: JoinHandle<()>,
 }
 
 impl Drop for ExclusiveSocket {
     fn drop(&mut self) {
-        if self.monitor.is_some() {
-            // Stop the writer before the reader closes. Socket close is
-            // asynchronous and monitor writes can block libzmq's I/O thread.
+        if let Some(monitor) = self.monitor.take() {
+            // Keep draining while unregister waits for libzmq's monitor lock.
+            // The writer may hold that lock while sending to the reader.
             // SAFETY: this live socket is exclusively owned. A null endpoint
             // unregisters its monitor without taking ownership of the socket.
             unsafe {
                 zmq_sys::zmq_socket_monitor(self.socket.as_mut_ptr(), std::ptr::null(), 0);
             }
+            monitor.state.stop.store(true, Ordering::Relaxed);
+            let _ = monitor.reader.join();
         }
     }
 }
 
-fn monitor_peer(context: &zmq::Context, socket: &zmq::Socket) -> zmq::Result<zmq::Socket> {
+fn monitor_peer(context: &zmq::Context, socket: &zmq::Socket) -> Result<PeerMonitor, BackendError> {
+    fn setup_error(error: zmq::Error) -> BackendError {
+        BackendError::InitializationError(format!("ZMQ readout monitor: {error}"))
+    }
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let endpoint = format!(
         "inproc://corpus-readout-monitor-{}",
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     );
-    let monitor = context.socket(zmq::PAIR)?;
-    monitor.set_linger(0)?;
+    let monitor = context.socket(zmq::PAIR).map_err(setup_error)?;
+    monitor.set_linger(0).map_err(setup_error)?;
+    // Wake periodically so teardown can join an idle reader.
+    monitor.set_rcvtimeo(25).map_err(setup_error)?;
     let events =
         zmq::SocketEvent::HANDSHAKE_SUCCEEDED.to_raw() | zmq::SocketEvent::DISCONNECTED.to_raw();
-    socket.monitor(&endpoint, i32::from(events))?;
-    monitor.connect(&endpoint)?;
-    Ok(monitor)
+    socket
+        .monitor(&endpoint, i32::from(events))
+        .map_err(setup_error)?;
+    monitor.connect(&endpoint).map_err(setup_error)?;
+    let state = Arc::new(PeerMonitorState::default());
+    let reader_state = Arc::clone(&state);
+    let reader = thread::Builder::new()
+        .name("corpus-readout-monitor".into())
+        .spawn(move || read_peer_events(monitor, &reader_state))
+        .map_err(|error| {
+            BackendError::InitializationError(format!("ZMQ monitor reader: {error}"))
+        })?;
+    Ok(PeerMonitor { state, reader })
+}
+
+fn read_peer_events(monitor: zmq::Socket, state: &PeerMonitorState) {
+    while !state.stop.load(Ordering::Relaxed) {
+        let parts = match monitor.recv_multipart(0) {
+            Ok(parts) => parts,
+            Err(zmq::Error::EAGAIN | zmq::Error::EINTR) => continue,
+            Err(_) => break,
+        };
+        if let Some([first, second, ..]) = parts.first().map(Vec::as_slice) {
+            let available = u16::from_ne_bytes([*first, *second])
+                == zmq::SocketEvent::HANDSHAKE_SUCCEEDED.to_raw();
+            state.available.store(available, Ordering::Relaxed);
+        }
+    }
+    state.available.store(false, Ordering::Relaxed);
 }
 
 const READOUT_RCVHWM: i32 = 16;
@@ -171,20 +218,10 @@ fn reconnect_config_from_env() -> ReconnectConfig {
 }
 
 impl ExclusiveSocket {
-    fn peer_available(&mut self) -> bool {
-        if let Some(monitor) = &self.monitor {
-            for _ in 0..RECEIVE_DRAIN_MAX_MESSAGES {
-                let Ok(parts) = monitor.recv_multipart(zmq::DONTWAIT) else {
-                    break;
-                };
-                let Some([first, second, ..]) = parts.first().map(Vec::as_slice) else {
-                    continue;
-                };
-                self.peer_available = u16::from_ne_bytes([*first, *second])
-                    == zmq::SocketEvent::HANDSHAKE_SUCCEEDED.to_raw();
-            }
-        }
-        self.peer_available
+    fn peer_available(&self) -> bool {
+        self.monitor
+            .as_ref()
+            .is_none_or(|monitor| monitor.state.available.load(Ordering::Relaxed))
     }
 
     fn recv_dontwait(&mut self) -> zmq::Result<zmq::Message> {
@@ -395,14 +432,11 @@ impl ZmqIpcBackend {
         let monitor = if endpoint.starts_with("inproc://") {
             None
         } else {
-            Some(monitor_peer(&self.context, &socket).map_err(|e| {
-                BackendError::InitializationError(format!("ZMQ readout monitor: {e}"))
-            })?)
+            Some(monitor_peer(&self.context, &socket)?)
         };
         let subscriber = ExclusiveSocket {
             socket,
             max_floats,
-            peer_available: monitor.is_none(),
             monitor,
         };
         subscriber.socket.connect(endpoint).map_err(|e| {
@@ -508,11 +542,6 @@ impl ZmqIpcBackend {
     }
 
     fn receive_readout(&mut self) -> Result<Vec<f32>, BackendError> {
-        // Keep the monitor moving for callers that only process readouts.
-        // The library still serves its cache while libzmq reconnects.
-        if let Some(socket) = self.lock_sub_socket().as_mut() {
-            socket.peer_available();
-        }
         let started = Instant::now();
         self.receive_readout_with_budget(|received| Self::drain_budget_exhausted(received, started))
     }
@@ -573,7 +602,7 @@ impl IpcBackend for ZmqIpcBackend {
         self.initialized
             && self
                 .lock_sub_socket()
-                .as_mut()
+                .as_ref()
                 .is_some_and(ExclusiveSocket::peer_available)
     }
 
@@ -926,14 +955,11 @@ mod tests {
         let publisher = context.socket(zmq::PUB).unwrap();
         publisher.bind(&endpoint).unwrap();
 
+        let observed_handshake = wait_until(Duration::from_secs(5), || backend.is_initialized());
         assert!(
             publish_until_seen(&publisher, &mut backend, 7, Duration::from_secs(5)),
             "timed out waiting for libzmq reconnect after late publisher bind"
         );
-        let observed_handshake = wait_until(Duration::from_secs(5), || {
-            backend.process_batch(&[]).unwrap();
-            backend.lock_sub_socket().as_ref().unwrap().peer_available
-        });
         assert_eq!(
             (observed_handshake, backend.last_readout),
             (true, vec![7.0])
