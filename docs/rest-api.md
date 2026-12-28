@@ -50,11 +50,14 @@ diagnostic text that may change between releases.
 | 500 Internal Server Error | `internal_error` | Service-internal failure (e.g. poisoned backend lock) |
 
 For ZMQ over IPC and TCP, initialization starts an asynchronous connection.
-ZMTP 1.0 and 2.0 publishers become ready when their first readout is queued,
-because those protocol versions do not emit the handshake-success event.
-Retry the request after the publisher connects or reconnects. If libzmq
-terminates the session, such as after rejecting an oversized frame, correct
-the publisher and call `POST /reset` followed by `POST /initialize`.
+ZMTP 1.0 and 2.0 publishers become ready when their first readout is queued
+on a fresh subscriber. After a disconnect, REST requires a new handshake
+event because the subscriber may still hold readouts from the previous peer.
+ZMTP 1.0 and 2.0 do not emit that event, so call `POST /reset` followed by
+`POST /initialize` to restore REST access to a legacy publisher. Modern peers
+become ready again after an automatic reconnect completes its handshake.
+If libzmq terminates the session, such as after rejecting an oversized frame,
+correct the publisher and call `POST /reset` followed by `POST /initialize`.
 For `inproc://`, libzmq provides no peer handshake monitor. The gate tracks
 the local subscriber lifecycle and can return cached readouts without a publisher.
 

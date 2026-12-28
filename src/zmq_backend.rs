@@ -83,6 +83,7 @@ const PEER_STARTING: u8 = 0;
 const PEER_CONNECTED: u8 = 1;
 const PEER_READY: u8 = 2;
 const PEER_DISCONNECTED: u8 = 3;
+const PEER_RECONNECTING: u8 = 4;
 
 struct PeerMonitor {
     state: Arc<PeerMonitorState>,
@@ -154,11 +155,16 @@ fn read_peer_events(monitor: zmq::Socket, state: &PeerMonitorState) {
 
 fn update_peer_readiness(state: &AtomicU8, event: u8) {
     if event == PEER_CONNECTED {
-        // Preserve a readout that arrived ahead of the monitor event.
+        // A reconnect can leave frames from the previous peer queued. Only a
+        // handshake event can establish readiness on this socket again.
         let current = state.load(Ordering::Relaxed);
-        if current != PEER_READY {
-            let _ = state.compare_exchange(current, event, Ordering::Relaxed, Ordering::Relaxed);
-        }
+        let next = match current {
+            PEER_STARTING => PEER_CONNECTED,
+            PEER_DISCONNECTED => PEER_RECONNECTING,
+            // Preserve a readout that arrived ahead of the first CONNECTED event.
+            _ => return,
+        };
+        let _ = state.compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed);
     } else {
         state.store(event, Ordering::Relaxed);
     }
@@ -267,8 +273,8 @@ impl ExclusiveSocket {
             return true;
         };
         let readiness = &monitor.state.readiness;
-        // libzmq's ZMTP 1.0 and 2.0 paths do not emit HANDSHAKE_SUCCEEDED.
-        // A readable frame proves the decoder is active without consuming it.
+        // Legacy ZMTP does not emit HANDSHAKE_SUCCEEDED. A pending frame
+        // establishes readiness on the first connection only.
         if readiness.load(Ordering::Relaxed) == PEER_CONNECTED
             && self
                 .socket
@@ -1195,6 +1201,60 @@ mod tests {
             drop(peer);
             assert!(wait_until(Duration::from_secs(2), || !backend.is_initialized()));
         }
+    }
+
+    #[test]
+    fn queued_legacy_readout_does_not_open_a_reconnecting_peer() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        fn accept(listener: &TcpListener) -> TcpStream {
+            let mut peer = None;
+            assert!(wait_until(Duration::from_secs(3), || {
+                peer = listener.accept().ok().map(|(stream, _)| stream);
+                peer.is_some()
+            }));
+            let peer = peer.unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            peer
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let mut backend = ZmqIpcBackend::new();
+        backend.initialize_at(&endpoint).unwrap();
+        let mut first = accept(&listener);
+
+        // Complete a normal legacy handshake and leave a valid readout queued.
+        first.write_all(&[1, 0, 13, 0]).unwrap();
+        first.write_all(&make_packet(8, &[0.5])).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || backend.is_initialized()));
+        first.shutdown(Shutdown::Both).unwrap();
+        drop(first);
+        assert!(wait_until(Duration::from_secs(3), || !backend.is_initialized()));
+
+        // Accept a new transport connection without completing the handshake.
+        let replacement = accept(&listener);
+        assert!(wait_until(Duration::from_secs(3), || {
+            let guard = backend.lock_sub_socket();
+            let state = &guard.as_ref().unwrap().monitor.as_ref().unwrap().state;
+            matches!(
+                state.readiness.load(Ordering::Relaxed),
+                PEER_CONNECTED | PEER_RECONNECTING
+            )
+        }));
+        assert!(
+            !backend.is_initialized(),
+            "an old queued frame cannot make the new peer ready"
+        );
+        assert_eq!(backend.process_batch(&[]).unwrap(), [0.5]);
+        assert!(
+            !backend.is_initialized(),
+            "draining the old frame cannot make the new peer ready"
+        );
+        drop(replacement);
     }
 
     #[test]
