@@ -79,9 +79,10 @@ struct PeerMonitorState {
     stop: AtomicBool,
 }
 
-const PEER_DISCONNECTED: u8 = 0;
+const PEER_STARTING: u8 = 0;
 const PEER_CONNECTED: u8 = 1;
 const PEER_READY: u8 = 2;
+const PEER_DISCONNECTED: u8 = 3;
 
 struct PeerMonitor {
     state: Arc<PeerMonitorState>,
@@ -145,12 +146,22 @@ fn read_peer_events(monitor: zmq::Socket, state: &PeerMonitorState) {
         let Some([first, second, ..]) = parts.first().map(Vec::as_slice) else {
             continue;
         };
-        state.readiness.store(
-            peer_event_readiness(u16::from_ne_bytes([*first, *second])),
-            Ordering::Relaxed,
-        );
+        let readiness = peer_event_readiness(u16::from_ne_bytes([*first, *second]));
+        update_peer_readiness(&state.readiness, readiness);
     }
     state.readiness.store(PEER_DISCONNECTED, Ordering::Relaxed);
+}
+
+fn update_peer_readiness(state: &AtomicU8, event: u8) {
+    if event == PEER_CONNECTED {
+        // Preserve a readout that arrived ahead of the monitor event.
+        let current = state.load(Ordering::Relaxed);
+        if current != PEER_READY {
+            let _ = state.compare_exchange(current, event, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    } else {
+        state.store(event, Ordering::Relaxed);
+    }
 }
 
 fn peer_event_readiness(event: u16) -> u8 {
@@ -233,6 +244,24 @@ fn reconnect_config_from_env() -> ReconnectConfig {
 }
 
 impl ExclusiveSocket {
+    fn record_readout(&self) {
+        if let Some(monitor) = &self.monitor {
+            let readiness = &monitor.state.readiness;
+            let _ = readiness.compare_exchange(
+                PEER_STARTING,
+                PEER_READY,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            let _ = readiness.compare_exchange(
+                PEER_CONNECTED,
+                PEER_READY,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     fn peer_available(&self) -> bool {
         let Some(monitor) = &self.monitor else {
             return true;
@@ -564,13 +593,14 @@ impl ZmqIpcBackend {
             };
             return Err(BackendError::CommunicationError(message.into()));
         }
-        let max_floats = socket.max_floats;
+        let readout = parse_readout_packet(&frame, socket.max_floats);
+        if readout.is_ok() {
+            socket.record_readout();
+        }
         drop(guard);
-        parse_readout_packet(&frame, max_floats)
-            .map(Some)
-            .inspect_err(|_| {
-                self.malformed_readouts = self.malformed_readouts.saturating_add(1);
-            })
+        readout.map(Some).inspect_err(|_| {
+            self.malformed_readouts = self.malformed_readouts.saturating_add(1);
+        })
     }
 
     fn receive_readout(&mut self) -> Result<Vec<f32>, BackendError> {
@@ -1144,8 +1174,17 @@ mod tests {
             );
             peer.write_all(prefix).unwrap();
             peer.write_all(&make_packet(5, &[0.5])).unwrap();
+            // Exercise both readiness entry points. The ZMTP 1.0 peer sends
+            // only one frame, and a library caller drains it before checking
+            // status. The ZMTP 2.0 path models the REST gate checking first.
             assert!(
-                wait_until(Duration::from_secs(2), || backend.is_initialized()),
+                wait_until(Duration::from_secs(2), || {
+                    if prefix == v1 {
+                        backend.process_batch(&[]).unwrap() == [0.5]
+                    } else {
+                        backend.is_initialized()
+                    }
+                }),
                 "legacy prefix {prefix:?}"
             );
             assert_eq!(backend.process_batch(&[]).unwrap(), vec![0.5]);
