@@ -83,6 +83,7 @@ required-features = ["zmq"]
 hex = "0.4"
 proptest = "1"
 sha2 = "0.10"
+tempfile = "3"
 # Router contract tests drive the axum Router in-process via `oneshot`.
 tower = { version = "0.5", features = ["util"] }
 

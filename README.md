@@ -145,10 +145,15 @@ The SUB reads `CORPUS_IPC_ZMQ_MAX_READOUT_FLOATS` at initialization (default
 `8 + 4 * max_floats` bytes (4104 by default). On IPC and TCP, libzmq rejects
 oversized frames before allocating the full payload and disconnects the peer.
 The backend cannot count those drops. After the disconnect is observed,
-REST endpoints that require initialization return HTTP 409. During an
-ordinary disconnect, the gate reopens after libzmq reconnects.
-Bundled libzmq 4.3.4 ends the session on this protocol error. After fixing
-the publisher, call `reset()` then `initialize()` to resume delivery.
+REST endpoints that require initialization return HTTP 409. Bundled libzmq
+4.3.4 ends the session on this protocol error. After fixing the publisher,
+call `POST /reset` then `POST /initialize` to resume delivery.
+
+After an ordinary publisher restart, REST reopens automatically when a
+modern peer completes its ZMTP handshake. ZMTP 1.0 and 2.0 peers lack the
+handshake-success event. Queued readouts can belong to the previous peer,
+so restoring REST access to a legacy publisher requires `POST /reset`
+followed by `POST /initialize` even after an ordinary disconnect.
 
 The parser independently rejects
 truncated or misaligned packets (`CommunicationError`) and excess floats
