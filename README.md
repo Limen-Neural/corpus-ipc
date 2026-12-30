@@ -8,6 +8,7 @@
 [![docs.rs](https://docs.rs/corpus-ipc/badge.svg)](https://docs.rs/corpus-ipc)
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/ec4e6b06c4ae4bc5935c078aab138a26)](https://app.codacy.com/gh/Limen-Neural/corpus-ipc/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 [![Maintainability](https://qlty.sh/gh/Limen-Neural/projects/corpus-ipc/maintainability.svg)](https://qlty.sh/gh/Limen-Neural/projects/corpus-ipc)
+[![CodeFactor grade](https://www.codefactor.io/repository/github/limen-neural/corpus-ipc/badge)](https://www.codefactor.io/repository/github/limen-neural/corpus-ipc)
 [![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/Limen-Neural/corpus-ipc?utm_source=oss&utm_medium=github&utm_campaign=Limen-Neural%2Fcorpus-ipc&labelColor=171717&color=FF570A&label=CodeRabbit+Reviews)](https://coderabbit.ai)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
