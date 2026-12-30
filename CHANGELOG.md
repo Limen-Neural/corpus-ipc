@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The binary readout SUB now caps wire frames at the configured tick and
+  float payload size and rejects multipart messages (#73). After an oversized
+  frame ends the session, fix the publisher, then call `reset()` and
+  `initialize()`. With the bundled IPC publisher, use a limit of at least
+  five floats so its handshake fits. IPC and TCP initialization rejects
+  smaller limits.
+- `process_batch` keeps the newest valid readout consumed before a parse or
+  receive error and returns that error to the caller (#74).
+
 ## [0.2.1] - 2026-10-26
 
 ### Fixed

@@ -3,7 +3,8 @@
 //! Black-box contract tests for the v0.2 REST router (LIM-1329).
 //!
 //! Drives the real `corpus_ipc::server::router` in-process with Tower's
-//! `oneshot` — no socket binding required. Assertions cover success bodies,
+//! `oneshot`. The ZMQ lifecycle test uses a local IPC publisher.
+//! Assertions cover success bodies,
 //! every documented error class, malformed JSON, and the reset →
 //! re-initialize lifecycle. Run with:
 //!
@@ -243,8 +244,121 @@ async fn poisoned_backend_lock_maps_to_500() -> TestResult {
 // ---------- ZMQ backend router exercise (feature `zmq`) ----------
 
 #[cfg(feature = "zmq")]
+fn wait_for_rest_test_child(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> TestResult {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            assert!(
+                status.success(),
+                "REST lifecycle subprocess exited with {status}"
+            );
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            // It may exit on its own between try_wait and kill.
+            let killed = child.kill();
+            let status = child.wait()?;
+            return Err(format!(
+                "REST lifecycle subprocess exceeded {timeout:?}: {status} (kill: {killed:?})"
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "zmq")]
+#[test]
+fn rest_test_child_timeout() -> TestResult {
+    const SLEEP_CHILD: &str = "CORPUS_IPC_TEST_SLEEP_CHILD";
+    if std::env::var_os(SLEEP_CHILD).is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        return Ok(());
+    }
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "rest_test_child_timeout"])
+        .env(SLEEP_CHILD, "1")
+        .spawn()?;
+    let timeout = std::time::Duration::from_millis(100);
+    let error = wait_for_rest_test_child(child, timeout).unwrap_err();
+    assert!(error.to_string().contains("subprocess exceeded 100ms"));
+    Ok(())
+}
+
+#[cfg(feature = "zmq")]
+async fn expect_readout(
+    app: &axum::Router,
+    publisher: &zmq::Socket,
+    tick: i64,
+    value: f32,
+) -> TestResult {
+    let mut frame = tick.to_le_bytes().to_vec();
+    frame.extend_from_slice(&value.to_le_bytes());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        publisher.send(frame.as_slice(), 0)?;
+        let (status, body) = post_json(app.clone(), "/process", r#"{"inputs": []}"#).await;
+        if status == 200 && body["output"] == json!([value]) {
+            return Ok(());
+        }
+        assert!(
+            status == 200 || status == 409,
+            "status: {status}, body: {body}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "readout {value} did not arrive: {status} {body}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "zmq")]
+async fn expect_session_loss(app: &axum::Router) {
+    // The monitor observes disconnection asynchronously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let (status, body) = post_json(app.clone(), "/process", r#"{"inputs": []}"#).await;
+        if status == 409 {
+            assert_error_envelope(status, &body, 409, "not_initialized");
+            break;
+        }
+        assert_eq!(status, 200, "body: {body}");
+        assert!(std::time::Instant::now() < deadline, "still serving {body}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (status, body) = post_json(app.clone(), "/save_state", r#"{"model_path":"unused"}"#).await;
+    assert_error_envelope(status, &body, 409, "not_initialized");
+}
+
+#[cfg(feature = "zmq")]
 #[tokio::test]
 async fn zmq_router_enforces_lifecycle_gate() -> TestResult {
+    const CHILD: &str = "CORPUS_IPC_TEST_REST_CHILD";
+    const ENDPOINT: &str = "ipc://readout.ipc";
+    const LIMIT: usize = 16;
+    if std::env::var_os(CHILD).is_none() {
+        // Own the directory until the child exits. A relative socket name
+        // also keeps long temporary paths out of the IPC address.
+        let directory = tempfile::tempdir()?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(directory.path())
+            .args([
+                "--exact",
+                "zmq_router_enforces_lifecycle_gate",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CORPUS_IPC_ZMQ_READOUT_IPC", ENDPOINT)
+            .env("CORPUS_IPC_ZMQ_MAX_READOUT_FLOATS", LIMIT.to_string())
+            .env_remove("CORPUS_IPC_ZMQ_RECONNECT_IVL_MS")
+            .env_remove("CORPUS_IPC_ZMQ_RECONNECT_IVL_MAX_MS")
+            .spawn()?;
+        return wait_for_rest_test_child(child, std::time::Duration::from_secs(15));
+    }
     #[allow(deprecated)]
     let app = router(BackendFactory::create(BackendType::ZmqIpc));
     // The 409 gate is transport-independent.
@@ -253,12 +367,25 @@ async fn zmq_router_enforces_lifecycle_gate() -> TestResult {
     // Reset is idempotent even before initialize.
     let (status, body) = post_json(app.clone(), "/reset", "{}").await;
     assert_eq!(status, 200, "body: {body}");
-    // Connecting the SUB socket does not require a live publisher; the
-    // subsequent /process drains to EAGAIN and returns the empty cache.
     let (status, body) = post_json(app.clone(), "/initialize", "{}").await;
     assert_eq!(status, 200, "body: {body}");
-    let (status, body) = post_json(app, "/process", r#"{"inputs": [1.0]}"#).await;
+    let (status, body) = post_json(app.clone(), "/process", r#"{"inputs": []}"#).await;
+    assert_error_envelope(status, &body, 409, "not_initialized");
+
+    let context = zmq::Context::new();
+    let publisher = context.socket(zmq::PUB)?;
+    publisher.set_linger(0)?;
+    publisher.bind(ENDPOINT)?;
+    expect_readout(&app, &publisher, 1, 0.5).await?;
+    publisher.send(vec![0u8; 8 + 4 * (LIMIT + 1)], 0)?;
+    expect_session_loss(&app).await;
+
+    let (status, body) = post_json(app.clone(), "/reset", "{}").await;
     assert_eq!(status, 200, "body: {body}");
-    assert_eq!(body["ok"], true);
+    let (status, body) = post_json(app.clone(), "/initialize", "{}").await;
+    assert_eq!(status, 200, "body: {body}");
+    expect_readout(&app, &publisher, 3, 0.75).await?;
+    let (status, body) = post_json(app, "/reset", "{}").await;
+    assert_eq!(status, 200, "body: {body}");
     Ok(())
 }

@@ -30,6 +30,10 @@ impl Default for RustBackend {
 }
 
 impl IpcBackend for RustBackend {
+    fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
     fn process_batch(&mut self, inputs: &[f32]) -> Result<Vec<f32>, BackendError> {
         if !self.initialized {
             return Err(BackendError::InitializationError(
@@ -78,6 +82,16 @@ impl IpcBackend for RustBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialized_state_tracks_lifecycle() {
+        let mut backend: Box<dyn IpcBackend> = Box::new(RustBackend::new());
+        assert!(!backend.is_initialized());
+        backend.initialize(None).unwrap();
+        assert!(backend.is_initialized());
+        backend.reset().unwrap();
+        assert!(!backend.is_initialized());
+    }
 
     #[test]
     fn process_before_init_returns_error() {
